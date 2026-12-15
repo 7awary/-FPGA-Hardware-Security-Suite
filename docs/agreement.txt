@@ -1,0 +1,81 @@
+# AES-128 Core to AES-GCM Controller Interface Specification
+
+**Project:** Hardware AES-GCM Implementation on FPGA  
+**Module:** `aes128_core` (Block Cipher Encryption Primitive)  
+**Target Integration:** Student 4 (AES-GCM Datapath & Control Unit)  
+**Standard Compliance:** NIST FIPS 197 (AES) & NIST SP 800-38D (GCM)
+
+---
+
+## 1. Functional Scope & Protocol Decisions
+* **Supported Operation:** **AES-128 Encryption Only**.
+  * *Rationale:* AES-GCM utilizes AES in Counter (CTR) mode for both encryption and decryption, as well as `AES_K(0^128)` to derive the hash subkey $H$. Hardware decryption primitives (`InvSubBytes`, `InvMixColumns`) are intentionally omitted to optimize FPGA LUT/FF utilization.
+* **Architecture:** Iterative round-based architecture (1 round per clock cycle) with on-the-fly key expansion.
+* **Latency & Throughput:**
+  * **Block Latency:** Fixed **11 clock cycles** from `start` assertion to `done` assertion.
+  * **Initiation Interval (II):** **11 clock cycles** (non-pipelined; accepts one new block every 11 cycles).
+
+---
+
+## 2. Data Format & Byte Ordering (Endianness)
+* **Convention:** **Big-Endian (Network Byte Order)** strictly following **NIST FIPS 197**.
+* **Bit Mapping:**
+  * Byte 0 (first byte of key or plaintext block) maps to the Most Significant Byte: **`[127:120]`**.
+  * Byte 15 (last byte of key or plaintext block) maps to the Least Significant Byte: **`[7:0]`**.
+* **Example Mapping (NIST FIPS 197 Appendix B):**
+  * Input Byte Stream: `32 43 f6 a8 88 5a 30 8d 31 31 98 a2 e0 37 07 34`
+  * Verilog 128-bit Vector: `128'h3243f6a8_885a308d_313198a2_e0370734`
+
+---
+
+## 3. Port List & Signal Definitions
+
+| Signal Name | Direction | Width | Active Level | Description |
+| :--- | :---: | :---: | :---: | :--- |
+| `clk` | Input | 1 | Rising Edge | System clock shared with the GCM controller. |
+| `rst_n` | Input | 1 | Active-Low | Synchronous reset. Resets internal FSM, state registers, and output flags. |
+| `key_in` | Input | 128 | — | 128-bit AES Cipher Key ($K$). |
+| `block_in` | Input | 128 | — | 128-bit input block (e.g., $0^{128}$ for $H$, or counter block $J_0, ICB$). |
+| `start` | Input | 1 | Active-High | 1-cycle pulse to initiate encryption. Ignored if `busy == 1`. |
+| `block_out` | Output | 128 | — | 128-bit encrypted output block. Valid when `done == 1`. |
+| `done` | Output | 1 | Active-High | 1-cycle pulse indicating `block_out` is valid and ready to be latched. |
+| `busy` | Output | 1 | Active-High | Indicates core is actively processing a block (`1` = busy, `0` = idle). |
+| `err` | Output | 1 | Active-High | 1-cycle error flag asserted if `start` is pulsed while `busy == 1`. |
+
+---
+
+## 4. Handshake & Timing Protocol
+
+### 4.1 Normal Operation
+1. **Idle State:** `busy == 0`, `done == 0`, `err == 0`.
+2. **Start Request:** Student 4's controller places valid `key_in` and `block_in` on the bus and asserts `start = 1` for **1 clock cycle**.
+3. **Execution (Cycles 1 to 10):**
+   * On the rising edge where `start == 1` (and `busy == 0`), `aes128_core` latches `key_in` and `block_in` internally and drives `busy = 1`.
+   * **Input Stability Rule:** Student 4's controller must keep `key_in` and `block_in` stable (or at minimum during the `start` cycle, as inputs are registered on acceptance; keeping them stable while `busy == 1` is recommended for clean debug).
+4. **Completion (Cycle 11):**
+   * `aes128_core` drives `block_out` with the final ciphertext, asserts `done = 1` for **1 clock cycle**, and de-asserts `busy = 0`.
+   * `block_out` remains stable until the next `start` pulse is accepted.
+5. **Back-to-Back Operation:** Student 4's controller may assert `start = 1` on the **exact same clock cycle** that `done == 1` (since `busy` returns to `0` on Cycle 11) to achieve maximum throughput (`II = 11` cycles).
+
+### 4.2 Clock & Reset Behavior
+* **Reset (`rst_n == 0`):** Synchronous to the rising edge of `clk`. Immediately aborts any ongoing encryption, clears `busy`, `done`, `err`, and zeros internal state registers to prevent key leakage.
+* **Recovery:** `start` may be asserted on the first rising edge after `rst_n` returns to `1`.
+
+### 4.3 Error Reporting (`err`)
+* **Condition:** If `start` is asserted (`1`) while `busy == 1` (i.e., before the current 11-cycle operation finishes):
+  * `aes128_core` **ignores** the new `start` request (protecting the active computation from corruption).
+  * `aes128_core` asserts `err = 1` for **1 clock cycle** on the following clock edge.
+  * The ongoing encryption continues uninterrupted and completes normally at Cycle 11.
+
+---
+
+## 5. Acceptance Test Suite (Sign-Off Criteria)
+The `aes128_core` module is cleared for integration with Student 4 once it passes the following verification tests:
+
+1. **NIST FIPS 197 Appendix B:** Single-block encryption matching official standard vectors (`Key = 2b7e1516...`, `PT = 3243f6a8...` $\rightarrow$ `CT = 3925841d...`).
+2. **NIST FIPS 197 Appendix C.1:** All-zero key and all-zero plaintext test vector.
+3. **GCM Subkey & Counter Stream:** Consecutive back-to-back encryptions (`start` pulsed on `done`) computing $H = \text{AES}_K(0^{128})$ followed by $E_K(J_0)$, $E_K(J_0+1)$, and $E_K(J_0+2)$ without idle cycles between blocks.
+4. **Dynamic Key Switch:** Changing `key_in` on consecutive blocks and verifying immediate key schedule update without stale round keys.
+5. **Mid-Operation Reset:** Asserting `rst_n = 0` at Cycle 5 of an active encryption and verifying clean return to `IDLE` (`busy = 0`, `done = 0`) and valid operation on the subsequent block.
+6. **Protocol Violation (`err` Check):** Pulsing `start = 1` at Cycle 4 while `busy == 1`; verifying `err` pulses for 1 cycle and Cycle 11 still outputs the valid ciphertext for the original block.
+

@@ -1,0 +1,7 @@
+
+خطوات التشغيل السريعة (في Vivado أو ModelSim):
+
+1. ضيف الـ 4 ملفات (aes128_sbox.v, aes128_key_expand.v, aes128_round.v, aes128_core.v) كـ Design Sources.
+2. ضيف ملف tb_aes128_core.v كـ Simulation Source.
+3. شغّل Run Behavioral Simulation، وبص على نافذة الـ Tcl Console؛ المفروض يطبعلك ALL ACCEPTANCE TESTS PASSED (0 ERRORS)!.
+لما تخلص المحاكاة وتطمن إن كل الـ Tests عدّت، تحب نجهز مع بعض Task 3 (تشغيل الكور على البوردة الحقيقية وقياس الموارد والـ Timing عبر UART و ILA)؟
